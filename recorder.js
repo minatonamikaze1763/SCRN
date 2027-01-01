@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const video=el('preview'),status=el('status'),indicator=el('indicator'),start=el('start'),stop=el('stop');
-const exportButtons=['mp4','webm','gif'].map(el);
+const exportButtons=['mp4','webm'].map(el);
 el('year').textContent=String(new Date().getFullYear());
 const mp4Types=['video/mp4;codecs="avc1.42E01E,mp4a.40.2"','video/mp4;codecs="avc1,mp4a.40.2"','video/mp4;codecs="avc1,opus"','video/mp4'];
 const webmTypes=['video/webm;codecs=vp8,opus','video/webm;codecs=vp9,opus','video/webm'];
@@ -58,7 +58,7 @@ async function loadConverter(){
 function argsFor(type,src){
  if(type==='mp4')return ['-i',src,'-c:v','libx264','-preset','ultrafast','-crf','30','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-movflags','+faststart','out.mp4'];
  if(type==='webm')return ['-i',src,'-c:v','libvpx','-deadline','realtime','-cpu-used','8','-b:v','2M','-c:a','libopus','out.webm'];
- return ['-i',src,'-vf','fps=10,scale=800:-2:flags=lanczos','-loop','0','out.gif'];
+ throw Error('Unsupported export format');
 }
 async function exportFile(type){
  if(!blob||busy)return;
@@ -75,11 +75,11 @@ async function exportFile(type){
   await ff.writeFile(input,new Uint8Array(await blob.arrayBuffer()));
   const exitCode=await ff.exec(argsFor(type,input));if(exitCode!==0)throw Error('Converter returned '+exitCode);
   const data=await ff.readFile(output);
-  save(new Blob([data],{type:type==='gif'?'image/gif':'video/'+type}),type);
+  save(new Blob([data],{type:'video/'+type}),type);
   say(type.toUpperCase()+' exported successfully.');setProgress(100);
  }catch(error){console.error(error);say(type.toUpperCase()+' export failed: '+(error.message||error)+'. Try the original format.');setProgress(null);}
  finally{if(ff&&listener)ff.off('progress',listener);if(ff){for(const file of [input,output]){try{await ff.deleteFile(file);}catch(_error){}}}busy=false;updateButtons();setTimeout(()=>{if(!busy)setProgress(null);},1600);}
 }
-for(const type of ['mp4','webm','gif'])el(type).addEventListener('click',()=>exportFile(type));
+for(const type of ['mp4','webm'])el(type).addEventListener('click',()=>exportFile(type));
 window.addEventListener('pagehide',()=>{release();if(blobURL)URL.revokeObjectURL(blobURL);});
 updateButtons();
