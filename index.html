@@ -4,8 +4,6 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Screen Recorder Pro - By MinaByte</title>
-    <script
-      src="https://cdn.jsdelivr.net/npm/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js"></script>
     <style>
       * {
         margin: 0;
@@ -107,10 +105,18 @@
         </button>
         <button class="stop" onclick="stopRecording()">Stop Recording</button>
         <button class="download" onclick="downloadWebM()">Download WebM</button>
-        <button class="convert disabled" onclick="convertToMP4()">
+        <button
+          id="mp4Btn"
+          class="convert disabled"
+          onclick="convertToMP4()"
+        >
           Export MP4
         </button>
-        <button class="convert disabled" onclick="convertToGIF()">
+        <button
+          id="gifBtn"
+          class="convert disabled"
+          onclick="convertToGIF()"
+        >
           Export GIF
         </button>
       </div>
@@ -127,6 +133,18 @@
 
       const video = document.getElementById("preview");
       const statusText = document.getElementById("status");
+      const mp4Btn = document.getElementById("mp4Btn");
+      const gifBtn = document.getElementById("gifBtn");
+
+      function setExportEnabled(enabled) {
+        [mp4Btn, gifBtn].forEach((btn) => {
+          if (enabled) {
+            btn.classList.remove("disabled");
+          } else {
+            btn.classList.add("disabled");
+          }
+        });
+      }
 
       async function startRecording() {
         try {
@@ -136,6 +154,7 @@
           });
 
           recordedChunks = [];
+          setExportEnabled(false);
 
           mediaRecorder = new MediaRecorder(stream, {
             mimeType: "video/webm",
@@ -155,6 +174,9 @@
             video.src = URL.createObjectURL(recordedBlob);
 
             statusText.innerText = "Recording complete.";
+            setExportEnabled(true);
+
+            stream.getTracks().forEach((track) => track.stop());
           };
 
           mediaRecorder.start();
@@ -183,43 +205,139 @@
         a.click();
       }
 
+      // ffmpeg.wasm loads from the internet on first use. The single-thread core
+      // runs without special server headers, so "Export MP4" works on GitHub Pages.
+      const FFMPEG_CORE_URL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm";
+      const FFMPEG_WORKER_DIR = "https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/esm";
+      let ffmpegInstance = null;
+
+      async function loadFfmpeg() {
+        if (ffmpegInstance) return ffmpegInstance;
+
+        statusText.innerText = "Loading converter (first use, ~30 MB)...";
+
+        const [{ FFmpeg }, { toBlobURL }] = await Promise.all([
+          import("https://esm.sh/@ffmpeg/ffmpeg@0.12.10"),
+          import("https://esm.sh/@ffmpeg/util@0.12.1"),
+        ]);
+
+        // A worker must come from the same origin. Fetch the worker script, point its
+        // imports at the CDN, and load it from a blob URL.
+        const workerSrc = await (
+          await fetch(FFMPEG_WORKER_DIR + "/worker.js")
+        ).text();
+        const workerFixed = workerSrc.replace(
+          /from\s+["']\.\/([^"']+)["']/g,
+          (m, file) => `from "${FFMPEG_WORKER_DIR}/${file}"`,
+        );
+        const classWorkerURL = URL.createObjectURL(
+          new Blob([workerFixed], { type: "text/javascript" }),
+        );
+
+        const ff = new FFmpeg();
+        await ff.load({
+          coreURL: await toBlobURL(
+            FFMPEG_CORE_URL + "/ffmpeg-core.js",
+            "text/javascript",
+          ),
+          wasmURL: await toBlobURL(
+            FFMPEG_CORE_URL + "/ffmpeg-core.wasm",
+            "application/wasm",
+          ),
+          classWorkerURL,
+        });
+
+        ffmpegInstance = ff;
+        return ff;
+      }
+
+      function saveBlob(blob, name) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      }
+
       async function convertToMP4() {
         if (!recordedBlob) {
           alert("Record first");
           return;
         }
 
-        const { createFFmpeg, fetchFile } = FFmpeg;
+        mp4Btn.classList.add("disabled");
+        gifBtn.classList.add("disabled");
 
-        const ffmpeg = createFFmpeg({
-          log: true,
-        });
+        let onProgress = null;
+        try {
+          const ff = await loadFfmpeg();
 
-        if (!ffmpeg.isLoaded()) {
-          await ffmpeg.load();
+          statusText.innerText = "Converting to MP4...";
+          onProgress = ({ progress }) => {
+            if (progress >= 0 && progress <= 1) {
+              statusText.innerText =
+                "Converting to MP4... " + Math.round(progress * 100) + "%";
+            }
+          };
+          ff.on("progress", onProgress);
+
+          await ff.writeFile(
+            "input.webm",
+            new Uint8Array(await recordedBlob.arrayBuffer()),
+          );
+
+          const code = await ff.exec([
+            "-i",
+            "input.webm",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "28",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            "output.mp4",
+          ]);
+
+          if (code !== 0) {
+            throw new Error("ffmpeg stopped with code " + code);
+          }
+
+          const data = await ff.readFile("output.mp4");
+
+          try {
+            await ff.deleteFile("input.webm");
+            await ff.deleteFile("output.mp4");
+          } catch (e) {
+            /* cleanup is best effort */
+          }
+
+          saveBlob(new Blob([data], { type: "video/mp4" }), "recording.mp4");
+          statusText.innerText = "MP4 exported.";
+        } catch (err) {
+          console.error("MP4 export failed", err);
+          alert(
+            "MP4 export failed: " +
+              (err && err.message ? err.message : err) +
+              ". Check that you are online and try again.",
+          );
+          statusText.innerText = "MP4 export failed.";
+        } finally {
+          if (onProgress && ffmpegInstance) {
+            ffmpegInstance.off("progress", onProgress);
+          }
+          setExportEnabled(!!recordedBlob);
         }
-
-        ffmpeg.FS("writeFile", "input.webm", await fetchFile(recordedBlob));
-
-        await ffmpeg.run(
-          "-i",
-          "input.webm",
-          "-c:v",
-          "libx264",
-          "-c:a",
-          "aac",
-          "output.mp4",
-        );
-
-        const data = ffmpeg.FS("readFile", "output.mp4");
-
-        const mp4Blob = new Blob([data.buffer], { type: "video/mp4" });
-
-        const a = document.createElement("a");
-
-        a.href = URL.createObjectURL(mp4Blob);
-        a.download = "recording.mp4";
-        a.click();
       }
 
       async function convertToGIF() {
@@ -228,38 +346,52 @@
           return;
         }
 
-        statusText.innerText = "Converting to GIF...";
+        mp4Btn.classList.add("disabled");
+        gifBtn.classList.add("disabled");
 
-        const { FFmpeg } = FFmpeg;
-        const ffmpeg = new FFmpeg();
+        try {
+          const ff = await loadFfmpeg();
 
-        await ffmpeg.load();
+          statusText.innerText = "Converting to GIF...";
 
-        const data = await fetch(URL.createObjectURL(recordedBlob)).then((r) =>
-          r.arrayBuffer(),
-        );
+          await ff.writeFile(
+            "input.webm",
+            new Uint8Array(await recordedBlob.arrayBuffer()),
+          );
 
-        await ffmpeg.writeFile("input.webm", new Uint8Array(data));
+          const code = await ff.exec([
+            "-i",
+            "input.webm",
+            "-vf",
+            "fps=10,scale=800:-1:flags=lanczos",
+            "output.gif",
+          ]);
 
-        await ffmpeg.exec([
-          "-i",
-          "input.webm",
-          "-vf",
-          "fps=10,scale=800:-1:flags=lanczos",
-          "output.gif",
-        ]);
+          if (code !== 0) {
+            throw new Error("ffmpeg stopped with code " + code);
+          }
 
-        const gifData = await ffmpeg.readFile("output.gif");
+          const gifData = await ff.readFile("output.gif");
 
-        const gifBlob = new Blob([gifData.buffer], { type: "image/gif" });
+          try {
+            await ff.deleteFile("input.webm");
+            await ff.deleteFile("output.gif");
+          } catch (e) {
+            /* cleanup is best effort */
+          }
 
-        const a = document.createElement("a");
-
-        a.href = URL.createObjectURL(gifBlob);
-        a.download = "recording.gif";
-        a.click();
-
-        statusText.innerText = "GIF exported";
+          saveBlob(new Blob([gifData], { type: "image/gif" }), "recording.gif");
+          statusText.innerText = "GIF exported.";
+        } catch (err) {
+          console.error("GIF export failed", err);
+          alert(
+            "GIF export failed: " +
+              (err && err.message ? err.message : err),
+          );
+          statusText.innerText = "GIF export failed.";
+        } finally {
+          setExportEnabled(!!recordedBlob);
+        }
       }
     </script>
   </body>
